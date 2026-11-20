@@ -63,7 +63,15 @@ Rust 编写，单个 `exe`，带桌面窗口、系统托盘与开机自启动；
 cargo build --release
 ```
 
-产物：`target\release\minimax-relay.exe`（无控制台弹窗；配置、日志、用量都写在 exe 同目录）。
+产物：`target\release\minimax-relay.exe`（无控制台弹窗；配置、日志、用量都写在 exe 同目录）。exe 已嵌入图标与版本信息。
+
+## 构建发布包
+
+```powershell
+.\scripts\package-release.ps1
+```
+
+生成 `dist\minimax-relay-v<版本>-windows-x64.zip`（含 exe、README、LICENSE、Release Notes 与架构文档）、暂存目录和 `SHA256SUMS.txt`。打包脚本不会包含 `config.json`、`logs/`、`usage/` 等运行时数据。
 
 ## 运行
 
