@@ -134,18 +134,12 @@ fn parse_coding_plan_remains(body: &str) -> Option<CodingPlanQuota> {
             .get("remains_time")
             .and_then(|v| v.as_u64())
             .unwrap_or(0),
-        interval_unlimited: item
-            .get("current_interval_status")
-            .and_then(|v| v.as_u64())
-            == Some(3),
+        interval_unlimited: item.get("current_interval_status").and_then(|v| v.as_u64()) == Some(3),
         weekly_remaining_percent: num(item
             .get("current_weekly_remaining_percent")
             .unwrap_or(&serde_json::Value::Null))
         .unwrap_or(0.0),
-        weekly_unlimited: item
-            .get("current_weekly_status")
-            .and_then(|v| v.as_u64())
-            == Some(3),
+        weekly_unlimited: item.get("current_weekly_status").and_then(|v| v.as_u64()) == Some(3),
     })
 }
 

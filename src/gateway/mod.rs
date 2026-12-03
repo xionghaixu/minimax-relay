@@ -47,11 +47,7 @@ pub struct AppState {
 }
 
 impl AppState {
-    pub fn new(
-        account: Arc<Account>,
-        http: reqwest::Client,
-        risk_guard: Arc<RiskGuard>,
-    ) -> Self {
+    pub fn new(account: Arc<Account>, http: reqwest::Client, risk_guard: Arc<RiskGuard>) -> Self {
         Self {
             account,
             http,
@@ -186,11 +182,7 @@ impl ServerHandle {
     }
 }
 
-pub async fn start(
-    state: Arc<AppState>,
-    bind: &str,
-    port: u16,
-) -> anyhow::Result<ServerHandle> {
+pub async fn start(state: Arc<AppState>, bind: &str, port: u16) -> anyhow::Result<ServerHandle> {
     let app = router(state);
     let listener = tokio::net::TcpListener::bind((bind, port))
         .await

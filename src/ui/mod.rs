@@ -149,15 +149,20 @@ pub fn run(start_in_tray: bool) -> anyhow::Result<()> {
         ..Default::default()
     };
 
-    tracing::info!(
-        "MiniMax Relay 启动（配置 {}）",
-        AppConfig::path().display()
-    );
+    tracing::info!("MiniMax Relay 启动（配置 {}）", AppConfig::path().display());
 
     eframe::run_native(
         "MiniMax Relay",
         options,
-        Box::new(move |cc| Ok(Box::new(App::new(cc, rt_handle, config, logs, start_hidden)))),
+        Box::new(move |cc| {
+            Ok(Box::new(App::new(
+                cc,
+                rt_handle,
+                config,
+                logs,
+                start_hidden,
+            )))
+        }),
     )
     .map_err(|e| anyhow::anyhow!("创建窗口失败: {e}"))?;
 
@@ -519,10 +524,7 @@ impl App {
                 if let Some(st) = &self.state {
                     st.set_local_key(Some(self.config.local_key.clone()));
                     st.set_min_credits(self.config.min_credits);
-                    st.set_model_policy(
-                        self.config.default_model.clone(),
-                        self.config.force_model,
-                    );
+                    st.set_model_policy(self.config.default_model.clone(), self.config.force_model);
                 }
                 tracing::info!("配置已保存: {}", AppConfig::path().display());
                 if need_restart {

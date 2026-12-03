@@ -252,8 +252,7 @@ pub async fn stream_openai_responses(
             }
         }
         if !trans.is_completed() {
-            let msg =
-                stream_err.unwrap_or_else(|| "上游流提前结束（未收到完成事件）".to_string());
+            let msg = stream_err.unwrap_or_else(|| "上游流提前结束（未收到完成事件）".to_string());
             let fail = trans.fail_frame(&msg);
             let _ = tx.send(Ok(Bytes::from(format!("{fail}\n\n")))).await;
         }

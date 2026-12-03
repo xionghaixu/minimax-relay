@@ -96,19 +96,14 @@ pub async fn ensure_credits(state: &AppState, oai_style: bool) -> Result<(), Res
     let snap = match &*cache {
         Some((t, s)) if t.elapsed() < TTL => s.clone(),
         _ => {
-            let token = state
-                .account
-                .auth
-                .access_token()
-                .await
-                .map_err(|e| {
-                    proto_err(
-                        oai_style,
-                        StatusCode::UNAUTHORIZED,
-                        &format!("获取令牌失败: {e:#}"),
-                        "invalid_api_key",
-                    )
-                })?;
+            let token = state.account.auth.access_token().await.map_err(|e| {
+                proto_err(
+                    oai_style,
+                    StatusCode::UNAUTHORIZED,
+                    &format!("获取令牌失败: {e:#}"),
+                    "invalid_api_key",
+                )
+            })?;
             let s = billing::membership_info(&state.http, &token)
                 .await
                 .map_err(|e| {

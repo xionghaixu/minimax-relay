@@ -37,9 +37,7 @@ impl UsageLogger {
         tokio::spawn(async move {
             while let Some(rec) = rx.recv().await {
                 let delta = match (last_credits, rec.credits_after) {
-                    (Some(prev), Some(after)) => {
-                        Some(((prev - after) * 1000.0).round() / 1000.0)
-                    }
+                    (Some(prev), Some(after)) => Some(((prev - after) * 1000.0).round() / 1000.0),
                     _ => None,
                 };
                 if rec.credits_after.is_some() {
@@ -109,7 +107,10 @@ pub fn today_summary() -> UsageSummary {
         };
         s.requests += 1;
         s.in_tok += v.get("in").and_then(serde_json::Value::as_i64).unwrap_or(0);
-        s.out_tok += v.get("out").and_then(serde_json::Value::as_i64).unwrap_or(0);
+        s.out_tok += v
+            .get("out")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(0);
         s.credits_used += v
             .get("delta")
             .and_then(serde_json::Value::as_f64)

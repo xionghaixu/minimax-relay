@@ -103,6 +103,9 @@ async fn cmd_status() -> Result<()> {
     let cfg = config::AppConfig::load();
     let probe = desktop::probe_desktop(cfg.effective_baseline_version());
     println!("桌面端巡检:");
+    if let Some(dir) = desktop::probe::detect_install_dir() {
+        println!("  安装目录    = {}", dir.display());
+    }
     println!(
         "  安装版本    = {}（已验证基线 {}）",
         probe.installed_version.as_deref().unwrap_or("未检测到"),

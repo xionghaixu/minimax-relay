@@ -115,10 +115,7 @@ fn hash_text_sample(v: &serde_json::Value, max_bytes: usize, out: &mut Vec<u8>) 
     }
 }
 
-pub fn derive_upstream_meta(
-    body: &serde_json::Value,
-    hints: &ClientHeaderHints,
-) -> UpstreamMeta {
+pub fn derive_upstream_meta(body: &serde_json::Value, hints: &ClientHeaderHints) -> UpstreamMeta {
     let is_iteration = body
         .get("messages")
         .and_then(serde_json::Value::as_array)

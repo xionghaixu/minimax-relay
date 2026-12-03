@@ -21,9 +21,7 @@ use crate::telemetry::spawn_credit_backfill;
 use crate::upstream::client::{
     derive_upstream_meta, extract_client_hints, sanitize_header_val, send_with_auth_retry,
 };
-use crate::upstream::errors::{
-    extract_business_code, extract_upstream_message, map_error_status,
-};
+use crate::upstream::errors::{extract_business_code, extract_upstream_message, map_error_status};
 
 async fn read_body_limited(req: Request, oai_style: bool) -> Result<axum::body::Bytes, Response> {
     let bytes = axum::body::to_bytes(req.into_body(), 64 * 1024 * 1024)
@@ -109,7 +107,11 @@ pub async fn health(State(state): State<Arc<AppState>>) -> Response {
 /// GET /v1/models：从桌面端 ~/.minimax/config.yaml 动态读取模型列表
 pub async fn models(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     if !check_auth(&state, &headers) {
-        return oai_err_response(StatusCode::UNAUTHORIZED, "无效的本地密钥", "invalid_api_key");
+        return oai_err_response(
+            StatusCode::UNAUTHORIZED,
+            "无效的本地密钥",
+            "invalid_api_key",
+        );
     }
     let (mut list, _) = config::load_desktop_models();
     if let Ok(cur) = state.default_model.read() {
@@ -140,7 +142,14 @@ pub async fn models(State(state): State<Arc<AppState>>, headers: HeaderMap) -> R
 pub async fn messages(State(state): State<Arc<AppState>>, req: Request) -> Response {
     let started = std::time::Instant::now();
     if !check_auth(&state, req.headers()) {
-        state.push_request("/v1/messages", "", 401, started.elapsed().as_millis() as u64, false, "无效的本地密钥".into());
+        state.push_request(
+            "/v1/messages",
+            "",
+            401,
+            started.elapsed().as_millis() as u64,
+            false,
+            "无效的本地密钥".into(),
+        );
         return err_response(StatusCode::UNAUTHORIZED, "无效的本地密钥");
     }
     let hints = extract_client_hints(req.headers(), true);
@@ -161,30 +170,66 @@ pub async fn messages(State(state): State<Arc<AppState>>, req: Request) -> Respo
                 let meta = derive_upstream_meta(&v, &hints);
                 if resolved != client_model {
                     if let Some(obj) = v.as_object_mut() {
-                        obj.insert("model".to_string(), serde_json::Value::String(resolved.clone()));
+                        obj.insert(
+                            "model".to_string(),
+                            serde_json::Value::String(resolved.clone()),
+                        );
                     }
-                    (axum::body::Bytes::from(v.to_string()), resolved, is_stream, meta)
+                    (
+                        axum::body::Bytes::from(v.to_string()),
+                        resolved,
+                        is_stream,
+                        meta,
+                    )
                 } else {
                     (body, resolved, is_stream, meta)
                 }
             }
             Err(e) => {
-                state.push_request("/v1/messages", "", 400, started.elapsed().as_millis() as u64, false, format!("请求体非法: {e}"));
+                state.push_request(
+                    "/v1/messages",
+                    "",
+                    400,
+                    started.elapsed().as_millis() as u64,
+                    false,
+                    format!("请求体非法: {e}"),
+                );
                 return err_response(StatusCode::BAD_REQUEST, &format!("请求体非法: {e}"));
             }
         };
     if let Err((resp, reason)) = ensure_risk_guard(&state, false) {
-        state.push_request("/v1/messages", &model, 503, started.elapsed().as_millis() as u64, is_stream, reason);
+        state.push_request(
+            "/v1/messages",
+            &model,
+            503,
+            started.elapsed().as_millis() as u64,
+            is_stream,
+            reason,
+        );
         return resp;
     }
     if let Err(resp) = ensure_credits(&state, false).await {
-        state.push_request("/v1/messages", &model, resp.status().as_u16(), started.elapsed().as_millis() as u64, is_stream, "积分不足或触发护栏".into());
+        state.push_request(
+            "/v1/messages",
+            &model,
+            resp.status().as_u16(),
+            started.elapsed().as_millis() as u64,
+            is_stream,
+            "积分不足或触发护栏".into(),
+        );
         return resp;
     }
     let slot = match state.account.acquire().await {
         Ok(p) => p,
         Err(e) => {
-            state.push_request("/v1/messages", &model, 503, started.elapsed().as_millis() as u64, is_stream, format!("闸门: {e}"));
+            state.push_request(
+                "/v1/messages",
+                &model,
+                503,
+                started.elapsed().as_millis() as u64,
+                is_stream,
+                format!("闸门: {e}"),
+            );
             return err_response(StatusCode::SERVICE_UNAVAILABLE, &format!("闸门: {e}"));
         }
     };
@@ -193,7 +238,12 @@ pub async fn messages(State(state): State<Arc<AppState>>, req: Request) -> Respo
         Ok(resp) if resp.status() == reqwest::StatusCode::OK => {
             state.risk_guard.record_success();
             let ms = started.elapsed().as_millis() as u64;
-            tracing::info!("POST /v1/messages model={} stream={} 200 ({}ms)", model, is_stream, ms);
+            tracing::info!(
+                "POST /v1/messages model={} stream={} 200 ({}ms)",
+                model,
+                is_stream,
+                ms
+            );
             state.push_request("/v1/messages", &model, 200, ms, is_stream, String::new());
             if is_stream {
                 forward_anthropic_stream(state, resp, model, slot).await
@@ -207,7 +257,10 @@ pub async fn messages(State(state): State<Arc<AppState>>, req: Request) -> Respo
                 spawn_credit_backfill(&state, "/v1/messages".into(), model, in_tok, out_tok);
                 (
                     StatusCode::OK,
-                    [(header::CONTENT_TYPE, HeaderValue::from_static("application/json"))],
+                    [(
+                        header::CONTENT_TYPE,
+                        HeaderValue::from_static("application/json"),
+                    )],
                     text,
                 )
                     .into_response()
@@ -215,7 +268,16 @@ pub async fn messages(State(state): State<Arc<AppState>>, req: Request) -> Respo
         }
         Ok(resp) => {
             drop(slot);
-            handle_upstream_error(&state, "/v1/messages", &model, is_stream, started, resp, false).await
+            handle_upstream_error(
+                &state,
+                "/v1/messages",
+                &model,
+                is_stream,
+                started,
+                resp,
+                false,
+            )
+            .await
         }
         Err(e) => {
             drop(slot);
@@ -231,8 +293,19 @@ pub async fn messages(State(state): State<Arc<AppState>>, req: Request) -> Respo
 pub async fn chat_completions(State(state): State<Arc<AppState>>, req: Request) -> Response {
     let started = std::time::Instant::now();
     if !check_auth(&state, req.headers()) {
-        state.push_request("/v1/chat/completions", "", 401, started.elapsed().as_millis() as u64, false, "无效的本地密钥".into());
-        return oai_err_response(StatusCode::UNAUTHORIZED, "无效的本地密钥", "invalid_api_key");
+        state.push_request(
+            "/v1/chat/completions",
+            "",
+            401,
+            started.elapsed().as_millis() as u64,
+            false,
+            "无效的本地密钥".into(),
+        );
+        return oai_err_response(
+            StatusCode::UNAUTHORIZED,
+            "无效的本地密钥",
+            "invalid_api_key",
+        );
     }
     let hints = extract_client_hints(req.headers(), false);
     let body = match read_body_limited(req, true).await {
@@ -242,7 +315,14 @@ pub async fn chat_completions(State(state): State<Arc<AppState>>, req: Request) 
     let mut oai: OaiRequest = match serde_json::from_slice(&body) {
         Ok(v) => v,
         Err(e) => {
-            state.push_request("/v1/chat/completions", "", 400, started.elapsed().as_millis() as u64, false, format!("请求体非法: {e}"));
+            state.push_request(
+                "/v1/chat/completions",
+                "",
+                400,
+                started.elapsed().as_millis() as u64,
+                false,
+                format!("请求体非法: {e}"),
+            );
             return oai_err_response(
                 StatusCode::BAD_REQUEST,
                 &format!("请求体非法: {e}"),
@@ -252,11 +332,25 @@ pub async fn chat_completions(State(state): State<Arc<AppState>>, req: Request) 
     };
     oai.model = state.resolve_model(&oai.model);
     if let Err((resp, reason)) = ensure_risk_guard(&state, true) {
-        state.push_request("/v1/chat/completions", &oai.model, 503, started.elapsed().as_millis() as u64, oai.stream, reason);
+        state.push_request(
+            "/v1/chat/completions",
+            &oai.model,
+            503,
+            started.elapsed().as_millis() as u64,
+            oai.stream,
+            reason,
+        );
         return resp;
     }
     if let Err(resp) = ensure_credits(&state, true).await {
-        state.push_request("/v1/chat/completions", &oai.model, resp.status().as_u16(), started.elapsed().as_millis() as u64, oai.stream, "积分不足或触发护栏".into());
+        state.push_request(
+            "/v1/chat/completions",
+            &oai.model,
+            resp.status().as_u16(),
+            started.elapsed().as_millis() as u64,
+            oai.stream,
+            "积分不足或触发护栏".into(),
+        );
         return resp;
     }
     let (anthropic_body, meta) = match openai_chat::convert_request(&oai) {
@@ -265,7 +359,14 @@ pub async fn chat_completions(State(state): State<Arc<AppState>>, req: Request) 
             (v.to_string().into_bytes(), meta)
         }
         Err(e) => {
-            state.push_request("/v1/chat/completions", &oai.model, 400, started.elapsed().as_millis() as u64, oai.stream, format!("协议转换失败: {e}"));
+            state.push_request(
+                "/v1/chat/completions",
+                &oai.model,
+                400,
+                started.elapsed().as_millis() as u64,
+                oai.stream,
+                format!("协议转换失败: {e}"),
+            );
             return oai_err_response(
                 StatusCode::BAD_REQUEST,
                 &format!("协议转换失败: {e}"),
@@ -276,7 +377,14 @@ pub async fn chat_completions(State(state): State<Arc<AppState>>, req: Request) 
     let slot = match state.account.acquire().await {
         Ok(p) => p,
         Err(e) => {
-            state.push_request("/v1/chat/completions", &oai.model, 503, started.elapsed().as_millis() as u64, oai.stream, format!("闸门: {e}"));
+            state.push_request(
+                "/v1/chat/completions",
+                &oai.model,
+                503,
+                started.elapsed().as_millis() as u64,
+                oai.stream,
+                format!("闸门: {e}"),
+            );
             return oai_err_response(
                 StatusCode::SERVICE_UNAVAILABLE,
                 &format!("闸门: {e}"),
@@ -290,8 +398,20 @@ pub async fn chat_completions(State(state): State<Arc<AppState>>, req: Request) 
             state.risk_guard.record_success();
             let request_model = oai.model.clone();
             let ms = started.elapsed().as_millis() as u64;
-            tracing::info!("POST /v1/chat/completions model={} stream={} 200 ({}ms)", request_model, oai.stream, ms);
-            state.push_request("/v1/chat/completions", &request_model, 200, ms, oai.stream, String::new());
+            tracing::info!(
+                "POST /v1/chat/completions model={} stream={} 200 ({}ms)",
+                request_model,
+                oai.stream,
+                ms
+            );
+            state.push_request(
+                "/v1/chat/completions",
+                &request_model,
+                200,
+                ms,
+                oai.stream,
+                String::new(),
+            );
             if oai.stream {
                 stream_openai_chat(state, resp, request_model, slot).await
             } else {
@@ -320,13 +440,33 @@ pub async fn chat_completions(State(state): State<Arc<AppState>>, req: Request) 
         }
         Ok(resp) => {
             drop(slot);
-            handle_upstream_error(&state, "/v1/chat/completions", &oai.model, oai.stream, started, resp, true).await
+            handle_upstream_error(
+                &state,
+                "/v1/chat/completions",
+                &oai.model,
+                oai.stream,
+                started,
+                resp,
+                true,
+            )
+            .await
         }
         Err(e) => {
             drop(slot);
             let ms = started.elapsed().as_millis() as u64;
-            tracing::warn!("POST /v1/chat/completions model={} 502 ({}ms): {e}", oai.model, ms);
-            state.push_request("/v1/chat/completions", &oai.model, 502, ms, oai.stream, e.clone());
+            tracing::warn!(
+                "POST /v1/chat/completions model={} 502 ({}ms): {e}",
+                oai.model,
+                ms
+            );
+            state.push_request(
+                "/v1/chat/completions",
+                &oai.model,
+                502,
+                ms,
+                oai.stream,
+                e.clone(),
+            );
             oai_err_response(
                 StatusCode::BAD_GATEWAY,
                 &format!("上游请求失败: {e}"),
@@ -340,8 +480,19 @@ pub async fn chat_completions(State(state): State<Arc<AppState>>, req: Request) 
 pub async fn responses(State(state): State<Arc<AppState>>, req: Request) -> Response {
     let started = std::time::Instant::now();
     if !check_auth(&state, req.headers()) {
-        state.push_request("/v1/responses", "", 401, started.elapsed().as_millis() as u64, false, "无效的本地密钥".into());
-        return oai_err_response(StatusCode::UNAUTHORIZED, "无效的本地密钥", "invalid_api_key");
+        state.push_request(
+            "/v1/responses",
+            "",
+            401,
+            started.elapsed().as_millis() as u64,
+            false,
+            "无效的本地密钥".into(),
+        );
+        return oai_err_response(
+            StatusCode::UNAUTHORIZED,
+            "无效的本地密钥",
+            "invalid_api_key",
+        );
     }
     let mut hints = extract_client_hints(req.headers(), false);
     let body = match read_body_limited(req, true).await {
@@ -351,7 +502,14 @@ pub async fn responses(State(state): State<Arc<AppState>>, req: Request) -> Resp
     let mut rr: ResponsesRequest = match serde_json::from_slice(&body) {
         Ok(v) => v,
         Err(e) => {
-            state.push_request("/v1/responses", "", 400, started.elapsed().as_millis() as u64, false, format!("请求体非法: {e}"));
+            state.push_request(
+                "/v1/responses",
+                "",
+                400,
+                started.elapsed().as_millis() as u64,
+                false,
+                format!("请求体非法: {e}"),
+            );
             return oai_err_response(
                 StatusCode::BAD_REQUEST,
                 &format!("请求体非法: {e}"),
@@ -361,11 +519,25 @@ pub async fn responses(State(state): State<Arc<AppState>>, req: Request) -> Resp
     };
     rr.model = state.resolve_model(&rr.model);
     if let Err((resp, reason)) = ensure_risk_guard(&state, true) {
-        state.push_request("/v1/responses", &rr.model, 503, started.elapsed().as_millis() as u64, rr.stream, reason);
+        state.push_request(
+            "/v1/responses",
+            &rr.model,
+            503,
+            started.elapsed().as_millis() as u64,
+            rr.stream,
+            reason,
+        );
         return resp;
     }
     if let Err(resp) = ensure_credits(&state, true).await {
-        state.push_request("/v1/responses", &rr.model, resp.status().as_u16(), started.elapsed().as_millis() as u64, rr.stream, "积分不足或触发护栏".into());
+        state.push_request(
+            "/v1/responses",
+            &rr.model,
+            resp.status().as_u16(),
+            started.elapsed().as_millis() as u64,
+            rr.stream,
+            "积分不足或触发护栏".into(),
+        );
         return resp;
     }
     if hints.session_id.is_none() {
@@ -381,7 +553,14 @@ pub async fn responses(State(state): State<Arc<AppState>>, req: Request) -> Resp
                 (v.to_string().into_bytes(), hist, meta)
             }
             Err(e) => {
-                state.push_request("/v1/responses", &rr.model, 400, started.elapsed().as_millis() as u64, rr.stream, format!("协议转换失败: {e}"));
+                state.push_request(
+                    "/v1/responses",
+                    &rr.model,
+                    400,
+                    started.elapsed().as_millis() as u64,
+                    rr.stream,
+                    format!("协议转换失败: {e}"),
+                );
                 return oai_err_response(
                     StatusCode::BAD_REQUEST,
                     &format!("协议转换失败: {e}"),
@@ -392,7 +571,14 @@ pub async fn responses(State(state): State<Arc<AppState>>, req: Request) -> Resp
     let slot = match state.account.acquire().await {
         Ok(p) => p,
         Err(e) => {
-            state.push_request("/v1/responses", &rr.model, 503, started.elapsed().as_millis() as u64, rr.stream, format!("闸门: {e}"));
+            state.push_request(
+                "/v1/responses",
+                &rr.model,
+                503,
+                started.elapsed().as_millis() as u64,
+                rr.stream,
+                format!("闸门: {e}"),
+            );
             return oai_err_response(
                 StatusCode::SERVICE_UNAVAILABLE,
                 &format!("闸门: {e}"),
@@ -406,8 +592,20 @@ pub async fn responses(State(state): State<Arc<AppState>>, req: Request) -> Resp
             state.risk_guard.record_success();
             let request_model = rr.model.clone();
             let ms = started.elapsed().as_millis() as u64;
-            tracing::info!("POST /v1/responses model={} stream={} 200 ({}ms)", request_model, rr.stream, ms);
-            state.push_request("/v1/responses", &request_model, 200, ms, rr.stream, String::new());
+            tracing::info!(
+                "POST /v1/responses model={} stream={} 200 ({}ms)",
+                request_model,
+                rr.stream,
+                ms
+            );
+            state.push_request(
+                "/v1/responses",
+                &request_model,
+                200,
+                ms,
+                rr.stream,
+                String::new(),
+            );
             if rr.stream {
                 stream_openai_responses(state, resp, request_model, req_history, slot).await
             } else {
@@ -440,7 +638,16 @@ pub async fn responses(State(state): State<Arc<AppState>>, req: Request) -> Resp
         }
         Ok(resp) => {
             drop(slot);
-            handle_upstream_error(&state, "/v1/responses", &rr.model, rr.stream, started, resp, true).await
+            handle_upstream_error(
+                &state,
+                "/v1/responses",
+                &rr.model,
+                rr.stream,
+                started,
+                resp,
+                true,
+            )
+            .await
         }
         Err(e) => {
             drop(slot);
