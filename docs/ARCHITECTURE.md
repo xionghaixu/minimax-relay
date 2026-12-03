@@ -1,218 +1,156 @@
 # 架构与协议分析
 
-本文记录 `minimax-relay` 的实现结构、上游协议细节、协议转换规则与风控取舍，供维护与二次开发参考。
+本文记录 `minimax-relay` 的标准分层架构、MiniMax Code 桌面端历代风控演进、自动升级/漂移检测与运行时熔断机制，以及上游协议与转换细节，供后续版本升级维护与二次开发参考。
 
 ## 1. 目标与边界
 
 | 项目 | 说明 |
 | --- | --- |
 | 目标 | 让本机已登录的 MiniMax Code 桌面端账号，为 Claude Code / Cursor 等客户端提供 Anthropic 与 OpenAI 兼容接口 |
-| 账号来源 | 仅复用桌面端 `auth.json`，不实现扫码登录，不申请新的 client |
-| 协议入口 | Anthropic Messages、OpenAI Chat Completions、OpenAI Responses |
-| 上游 | 桌面端同款模型网关 `agent.minimax.cn`，Anthropic Messages 协议 |
-| 不做的事 | 多账号池、自动注册、自动重试风暴、修改桌面端凭据、对外公网服务 |
+| 账号来源 | 仅只读复用桌面端 `auth.json`，不实现扫码登录，不申请新 client，不触碰 refresh token |
+| 协议入口 | Anthropic Messages (`/v1/messages`)、OpenAI Chat Completions (`/v1/chat/completions`)、OpenAI Responses (`/v1/responses`) |
+| 上游 | 桌面端同款托管模型网关 `agent.minimax.cn`，Anthropic Messages 协议（已对齐基线 `v3.1.22`） |
+| 不做的事 | 多账号池、自动注册、自动重试风暴、修改桌面端文件、绕过风控、对外公网服务 |
 
-## 2. 模块划分
+## 2. 标准分层架构（单向依赖）
 
-| 文件 | 职责 | 关键点 |
-| --- | --- | --- |
-| `main.rs` | 入口与 CLI | 无子命令 → GUI；`serve` / `status` → 终端模式 |
-| `gui.rs` | 桌面窗口、托盘、开机自启动 | eframe/egui；托盘用 muda 菜单；注册表 Run 项 |
-| `config.rs` | 配置、常量、桌面端模型列表 | 配置在 exe 同目录；解析 `~/.minimax/config.yaml` |
-| `desktop_auth.rs` | 桌面端凭据读取与被动同步 | **只读**，不刷新、不回写 |
-| `account.rs` | 并发闸门与最小间隔 | 信号量 + 互斥时间戳 + jitter |
-| `server.rs` | Axum 路由、上游请求、错误映射 | 透传 + 转换入口；积分护栏；请求记录 |
-| `openai.rs` | OpenAI ↔ Anthropic 转换 | Chat 与 Responses 两套请求/响应/流式转换 |
-| `credits.rs` | 积分、Token Plan、签到 | `get_membership_info`、`signin/status` |
-| `usage.rs` | 用量记录与积分对账 | jsonl + 异步回填 |
+项目按职责拆分为 8 个标准层次，严格遵循单向依赖原则；后期 MiniMax Code 桌面端升级时，只需定位修改 `config/`、`desktop/` 或 `upstream/`，不影响协议翻译、网关路由和 UI：
 
-## 3. 凭据与登录态
-
-### 3.1 读取
-
-`desktop_auth::load_from` 读取：
-
+```text
+main.rs（CLI / GUI 入口装配）
+  ├─ ui/            表现层：eframe/egui 窗口、告警横幅、系统托盘、后台巡检
+  │   ├─ mod.rs       App 状态机、网关生命周期、60s 桌面端升级监控
+  │   ├─ pages.rs     运行总览（含风控漂移/熔断横幅）、运行日志、设置页
+  │   ├─ theme.rs     配色、字体、样式、图标与通用组件
+  │   └─ tray.rs      系统托盘、按天日志落盘、开机自启动与 Windows 窗口隐藏
+  ├─ gateway/       本地 HTTP 网关层：Axum 路由、鉴权、风控闸门、流式转发
+  │   ├─ mod.rs       AppState、ServerHandle、路由装配
+  │   ├─ auth.rs      本地密钥校验、RiskGuard 放行检查、积分护栏
+  │   ├─ handlers.rs  /health /v1/models /v1/messages /v1/chat/completions /v1/responses
+  │   └─ streaming.rs Anthropic 透传流、OpenAI Chat/Responses 流式翻译
+  ├─ protocol/      协议翻译层（纯函数，无网络 IO）
+  │   ├─ sse.rs             UTF-8 安全的 SSE 帧解析器
+  │   ├─ anthropic.rs       消息清洗、tool_use/tool_result 链修复、usage 提取
+  │   ├─ openai_chat.rs     OpenAI Chat ↔ Anthropic 双向转换与流式状态机
+  │   └─ openai_responses.rs OpenAI Responses ↔ Anthropic 转换与 64 轮历史缓存
+  ├─ upstream/      上游网关通信与风控层（升级维护核心层）
+  │   ├─ gate.rs      单账号并发信号量 + 最小请求间隔 + 随机 jitter
+  │   ├─ guard.rs     桌面端漂移阻断 + 运行时风控熔断守卫（RiskGuard）
+  │   ├─ errors.rs    上游错误码与 HTTP 状态映射（含 40320 禁发检测）
+  │   ├─ client.rs    托管网关请求头构造、会话/轮次派发与 401 单次同步重试
+  │   └─ billing.rs   OP 积分、5 小时/周 Coding Plan 余量、每日签到接口
+  ├─ desktop/       MiniMax Code 桌面端只读适配层（升级维护核心层）
+  │   ├─ auth.rs      只读同步 ~/.minimax/auth/prod/cn/mcode-public/auth.json
+  │   ├─ asar.rs      零依赖只读 Electron app.asar 索引读取器
+  │   └─ probe.rs     桌面端版本、UA、X-Mavis-* 请求头、baseURL、auth schema 漂移探针
+  ├─ telemetry/     用量可观测层（异步 JSONL 落盘、今日汇总、30s 冷却积分对账）
+  ├─ domain/        纯领域模型层（无 IO：credits / quota / signin / drift / circuit）
+  └─ config/        配置与协议基线契约层（BASELINE_DESKTOP_VERSION、AppConfig、desktop config.yaml）
 ```
+
+> **升级维护指引**：当 MiniMax Code 桌面端发布新版本并触发漂移告警时，只需按序检查：
+> 1. `config/mod.rs` 顶部的「基线契约常量」区块（`BASELINE_DESKTOP_VERSION`、`EXPECTED_MANAGED_BASE_URL`、`USER_AGENT`、`AUTH_SCHEMA_VERSION`）；
+> 2. `desktop/probe.rs` 的 `KNOWN_MAVIS_HEADERS` 与探针路径；
+> 3. `upstream/client.rs` 的请求头构造与 `upstream/errors.rs` 的错误码表。
+
+## 3. 桌面端升级漂移检测与运行时熔断
+
+MiniMax Code 桌面端更新频繁（45 天内实测迭代 14 个版本，从 `3.1.3` 到 `3.1.22`），且历代风控逐步增强（从早期 `token` 头迁移至 OAuth2 Bearer，后续依次引入 `X-Mavis-Turn-Phase`、`X-Mavis-Turn-Id` 审核字段、以及 `40320` 禁发消息限制码）。为避免桌面端静默更新调整风控后本程序仍盲目调用，项目内置两道保护机制：
+
+### 3.1 静态/文件变化巡检（`desktop/probe.rs` + `desktop/asar.rs`）
+
+启动时执行一次，后台（GUI 与 CLI `serve` 均生效）每 60 秒比对 `app.asar` / `~/.minimax/config.yaml` / `auth.json` 的大小与修改时间（`ProbeStamp`）；仅在文件发生变化时才通过零依赖只读 `AsarReader` 解析：
+
+| 检查项 | 来源 | 触发级别 |
+| --- | --- | --- |
+| 桌面端版本号 | `app.asar` → `package.json` (`version`) | 仅版本号变化 → `VersionChanged`（黄色提示；开启 `strict_version_guard` 时暂停转发） |
+| 托管请求 UA | `app.asar` → `model-resolver-helpers.js` (`MANAGED_PROVIDER_USER_AGENT`) | 与 `MiniMaxAgent` 不一致 → `RiskDrift`（红色阻断） |
+| 托管自定义头 | `model-resolver-helpers.js` 内所有 `X-Mavis-*` / `X-Minimax-*` / `X-MCode-*` | 出现未适配的新头（或核心文件被重构移动）→ `RiskDrift`（红色阻断） |
+| 托管网关地址 | `~/.minimax/config.yaml` (`provider.minimax.options.baseURL`) | 域名或路径偏离基线 → `RiskDrift`（红色阻断） |
+| 凭据结构版本 | `auth.json` (`schemaVersion` / `clientId`) | `schemaVersion != 1` → `RiskDrift`（红色阻断） |
+
+- 默认 `block_on_risk_drift = true`：一旦判定为 `RiskDrift`，网关立即返回 `503 Service Unavailable` 暂停模型转发，同时在 GUI 顶部栏与总览页展示详细漂移项；用户可在核实后选择「重新检测」或「临时放行（自担风险）」。
+- 若仅版本号升级（`VersionChanged`）而关键协议头/UA/网关地址均未变化：默认不中断使用，仅在总览页展示升级提醒与「确认新版本」按钮；若希望最保守策略，可在设置页开启 `strict_version_guard`。
+
+### 3.2 运行时风控熔断（`upstream/guard.rs`）
+
+即使静态探针未发现变更，若上游在运行中返回明确风控信号，`RiskGuard` 会立即介入：
+
+| 运行时信号 | 处理动作 | 恢复方式 |
+| --- | --- | --- |
+| 上游业务码 `40320`（账号被限制发消息） | 立即**硬熔断**（`HardTripped`），暂停所有模型转发 | 人工在桌面端确认状态后，点击「解除熔断并恢复」 |
+| 上游 HTTP `403`（疑似新风控拦截或协议头拒绝） | 立即**硬熔断**（`HardTripped`） | 人工核查桌面端与日志后手动解除 |
+| 连续 3 次触发限流/额度拒绝（HTTP `429` 或 `2056` / `2067` / `42212` / `50111` / `50150`） | 自动进入 **5 分钟冷却**（`Cooldown`），避免继续撞限流 | 5 分钟后自动恢复，或手动解除 |
+
+`GET /health` 会实时返回 `desktop_version`、`desktop_baseline`、`drift_level`、`guard_blocked` 与 `guard_reason`，方便外部监控脚本感知状态。
+
+## 4. 凭据与登录态（只读策略）
+
+`desktop/auth.rs` 只读解析：
+
+```text
 %USERPROFILE%\.minimax\auth\prod\cn\mcode-public\auth.json
 ```
 
-从 `records` 中筛选 `clientId == "mcode-public"` 且 `accessToken` 非空的记录，取 `expiresAtMs` 最大的一条，字段包括：
+筛选 `clientId == "mcode-public"` 且 `accessToken` 非空、过期时间最晚的记录，且**不将 `refreshToken` 读入内存**。
 
-- `accessToken` / `refreshToken`
-- `expiresAtMs` / `generation`
-- `loginEpoch`
+- **绝不主动刷新**：桌面端自身负责 OAuth token 轮换；代理侧绝不写入 `auth.json` 或发起 refresh 请求，避免 refresh token 轮换冲突导致桌面端掉登录。
+- **被动同步**：GUI 每 15 秒 / CLI `serve` 每 30 秒检查文件变更；上游返回 `401` 时最多同步一次文件并在令牌确有更新时重试一次（此时尚未向客户端输出任何字节）。
 
-### 3.2 同步策略（重要）
+## 5. 上游协议与错误映射
 
-- **只读**：网关不写 `auth.json`，不主动调用 OAuth 刷新接口，避免与桌面端争抢 refresh token。
-- 内存中的令牌过期时，`access_token()` 会重新读取文件；文件中的令牌仍有效则采用，否则返回错误提示用户保持桌面端登录。
-- GUI 状态循环每 15 秒调用一次 `sync_from_file()`：文件中的 `generation` 或过期时间更新时覆盖内存值。
-- 上游返回 `401` 时，`send_with_auth_retry()` 再同步一次文件，若确有更新则重试一次；否则原样返回 401。此时尚未向客户端输出任何字节，因此重试是安全的。
-
-### 3.3 为什么不做主动刷新
-
-桌面端自身负责令牌轮换。网关若同时刷新，会触发 refresh token 轮换冲突（后刷新者使前者失效），导致桌面端掉登录。只读 + 被动同步是最稳妥的策略。
-
-## 4. 上游协议
-
-### 4.1 端点
+### 5.1 端点（`config/mod.rs`）
 
 | 用途 | URL |
 | --- | --- |
 | 模型请求 | `https://agent.minimax.cn/mavis/api/v1/llm/v1/messages` |
-| 积分 | `https://agent.minimax.cn/matrix/api/v1/commerce/get_membership_info` |
-| 签到 | `https://agent.minimax.cn/minimax-cloud/api/v1/signin/status` |
+| 会员与 OP 积分 | `https://agent.minimax.cn/matrix/api/v1/commerce/get_membership_info` |
+| 5 小时 / 周额度 | `https://www.minimaxi.com/v1/api/openplatform/coding_plan/remains` |
+| 签到状态 / 领取 | `https://agent.minimax.cn/minimax-cloud/api/v1/signin/status` / `claim` |
 
-### 4.2 请求头
+### 5.2 托管模型请求头（`upstream/client.rs`）
 
 | 头 | 值 | 说明 |
 | --- | --- | --- |
-| `Authorization` | `Bearer <access_token>` | 桌面端令牌 |
-| `user-agent` | `MiniMaxAgent` | 与桌面端一致 |
-| `x-mavis-session-id` | 每请求一个新 UUID | 会话隔离 |
-| `x-mavis-agent-id` | `op_group_id` | 账号级稳定，启动自检时提取 |
-| `x-mavis-timezone-offset` | 本机 UTC 偏移秒数 | 东八区为 `28800` |
-| `x-mavis-turn-phase` | `initial` | 单轮请求 |
+| `Authorization` | `Bearer <access_token>` | 桌面端 OAuth 令牌 |
+| `User-Agent` | `MiniMaxAgent` | 与桌面端 `MANAGED_PROVIDER_USER_AGENT` 一致 |
+| `anthropic-version` | `2023-06-01` | 若客户端传入合法值则透传，否则补齐默认值 |
+| `X-Mavis-Session-Id` | 稳定会话 UUID | 优先复用客户端会话头或基于首条消息派生，避免每轮随机 |
+| `X-Mavis-Agent-Id` | `main` | 与桌面端主代理默认 ID 一致 |
+| `X-Mavis-Timezone-Offset` | 本机 UTC 偏移秒数 | 东八区为 `28800` |
+| `X-Mavis-Turn-Id` | 每请求唯一 UUID | 对应桌面端每轮审核与诊断 ID |
+| `X-Mavis-Turn-Phase` | `initial` / `iteration` / `compaction` | 根据消息历史是否包含 `tool_result` 或上下文摘要自动判定 |
 
-请求体：Anthropic Messages JSON，原样转发；不注入、不改写字段。
-响应：`200` 时按上游 `Content-Type` 原样转发字节流（SSE 不解析，避免缓冲和延迟）。
+### 5.3 上游业务错误码（`upstream/errors.rs`）
 
-### 4.3 上游业务错误码
-
-| 业务码 | 含义 | 本地映射 |
+| 业务码 / 状态 | 含义 | 本地映射 |
 | --- | --- | --- |
-| `50110` | 积分余额不足 | `402 Payment Required` |
-| `42212` / `50111` / `50150` | 额度达限 / 限流 | `429 Too Many Requests` |
-| `50151` | 集群过载 | `503 Service Unavailable` |
-| 其他 | — | 按 HTTP 状态映射 |
+| `40320` | 账号被后台限制发消息（不可重试） | `403 Forbidden` + **触发硬熔断** |
+| `1400010161` / `1008` / `50110` | 余额或积分不足 | `402 Payment Required` |
+| `2056` / `2067` / `42212` / `50111` / `50150` | Token Plan 达限 / 速率限制 | `429 Too Many Requests`（连续 3 次触发 5 分钟冷却） |
+| `50151` / HTTP `529` | 集群过载 | `503 Service Unavailable` |
+| `2066` | 上游请求超时 | `504 Gateway Timeout` |
+| `2013` | 参数非法 / 上下文超限 / 媒体异常 | `400 Bad Request` |
 
-HTTP 映射：`401/403 → 401`，`408 → 408`，`429 → 429`，`≥500 → 502`，其余 → `502`。
+## 6. 并发、积分护栏与用量
 
-## 5. 协议转换
+- **并发闸门（`upstream/gate.rs`）**：`Semaphore(max_concurrent)`（1–4，默认 2），RAII `SlotPermit` 覆盖完整 SSE 流式生命周期；每次请求强制间隔 `min_interval_ms`（默认 300ms）+ 150–600ms 随机 jitter。
+- **积分护栏（`gateway/auth.rs`）**：当 `min_credits > 0` 时启用（60s 缓存）；仅当 `op_total < min_credits` **且** 5 小时/周 Token Plan 均无余量时返回 `402`。
+- **用量与对账（`telemetry/usage.rs`）**：流结束写入 `<exe目录>\usage\usage-YYYYMMDD.jsonl`，后台积分对账带 30 秒冷却去重；每日已签到日期持久化到 `config.json`，重启后当天不再重复查询签到状态。
+- **零自动重试**：除 `401` 且检测到 `auth.json` 确有更新外，不对限流/超时/5xx 自动重试。
 
-### 5.1 Anthropic Messages（`POST /v1/messages`）
-
-纯透传：校验本地密钥 → 读取请求体（上限 64MB，剥离 UTF-8 BOM）→ 检查积分护栏 → 申请并发许可 → 带上游请求头发送 → 响应流原样返回。
-
-客户端断开时下游流被 drop，上游连接随之中止，避免继续产生无意义计费。
-
-### 5.2 OpenAI Chat Completions（`POST /v1/chat/completions`）
-
-请求映射（`openai::convert_request`）：
-
-| OpenAI | Anthropic |
-| --- | --- |
-| `system` / `developer` 消息 | 顶层 `system` |
-| `user` 文本 | `user` + `text` 块 |
-| `image_url`（data URI / http） | `image` 块（base64 或 url source） |
-| `assistant.tool_calls` | `tool_use` 块 |
-| `role: tool` | `user` 消息内的 `tool_result` 块 |
-| `tools` / `tool_choice` | `tools` / `tool_choice` |
-| `max_tokens`、`temperature`、`top_p`、`stop` | 同名或等价字段 |
-
-响应映射：`text → content`、`thinking → reasoning_content`、`tool_use → tool_calls`；`stop_reason` 转为 `finish_reason`。
-
-流式：把 Anthropic SSE 事件逐条转换为 OpenAI `chat.completion.chunk`，处理首包 role、增量文本/推理、工具调用参数拼接、`finish_reason`、`usage` 与 `[DONE]`。
-
-### 5.3 OpenAI Responses（`POST /v1/responses`）
-
-`convert_responses_request` 将 `input`（字符串或消息数组）、`instructions`、工具定义等转换为 Anthropic Messages；非流式用 `convert_responses_output` 组装 `output` 数组，流式用 `ResponsesSseTranslator` 转为 Responses 事件序列。
-
-### 5.4 模型选择
-
-`AppState::resolve_model`：
-
-- `force_model = true` 或客户端未传 `model` → 使用 `default_model`
-- 否则使用客户端传入的 `model`
-
-默认模型可在「运行总览 → 模型」中切换，立即生效并持久化。
-
-## 6. 并发、限流与护栏
-
-### 6.1 并发闸门（`account.rs`）
-
-- `Semaphore(max_concurrent)`，范围 1–4，默认 2；拿不到许可就排队，不硬冲。
-- 最小请求间隔默认 300ms；`acquire` 时若距上次请求不足间隔，则补足并叠加 150–600ms 随机抖动。
-- `SlotPermit` 采用 RAII，请求结束自动释放。
-
-### 6.2 积分护栏
-
-- 设置 `min_credits > 0` 时启用；积分缓存 TTL 60 秒。
-- 仅当 `op_total < min_credits` **且** `tp_remains <= 0` 时返回 `402`；Token Plan 有余量时放行，与上游「先 Token Plan、后积分」的计费顺序一致。
-
-### 6.3 重试策略
-
-除「上游 401 + 凭据文件确有更新」外，**不做任何自动重试**。限流、超时、5xx 全部直接映射给客户端，由客户端自行决定退避，避免重试风暴放大风控风险。
-
-## 7. 积分、用量与日志
-
-### 7.1 积分
-
-`credits::membership_info` 以 `Bearer + POST {}` 调用，解析：
-
-- `op_credit_summary.total_remaining_amount`（总计）
-- `free_amount` / `purchased_amount`（免费 / 购买）
-- `tp_remains`（Token Plan 余量）
-- `op_group_id`（作为 `x-mavis-agent-id`）
-- `coding_plan.remains`（5 小时 / 周滚动窗口）
-
-### 7.2 用量
-
-- 每次请求结束后延迟 500ms 查询积分，最多 3 次（间隔 1.5s），非阻塞、失败不影响响应。
-- 记录写入 `<exe目录>\usage\usage-YYYYMMDD.jsonl`，字段：`ts / endpoint / model / in / out / credits_after / delta`。
-- `delta` 为「上一条余额 − 本次余额」，因此程序重启后的第一条记录 delta 可能为空。
-
-### 7.3 日志
-
-- 系统日志：内存环形缓冲 1000 行 + 按天写入 `<exe目录>\logs\`，界面展示最近 500 行。
-- 请求日志：内存最近 200 条，含时间、端点、模型、模式、状态、耗时、错误摘要；重启即清空。
-- 不记录 access token / refresh token。
-
-## 8. GUI 与托盘
-
-- 启动：单实例互斥（`minimax-relay-desktop-v1`），重复启动弹窗提示。
-- 窗口 960×680（最小 760×520），中文字体优先 `msyh.ttc`。
-- 三页：运行总览 / 运行日志 / 设置；顶栏显示运行状态与端口。
-- 关闭行为由 `minimize_to_tray_on_close` 决定：最小化到托盘或真正退出。
-- 托盘菜单：显示主窗口 / 开机自启动（勾选）/ 关闭时最小化到托盘（勾选）/ 退出。
-- 开机自启动：写 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`，值为 `"<exe>" --tray`；每次以自启动状态运行时刷新路径，避免移动 exe 后失效。
-- 状态循环：每 1 秒刷新令牌剩余；每 15 秒同步凭据文件；每 60 秒刷新积分与签到；每 30 秒汇总今日用量。
-
-## 9. 关键设计取舍
-
-| 决策 | 原因 |
-| --- | --- |
-| 凭据只读、不主动刷新 | 避免 refresh token 轮换冲突导致桌面端掉登录 |
-| 零自动重试 | 重试会放大上游压力，更容易触发风控；429 语义直传更诚实 |
-| 请求体透传而非重建 | 保证 Anthropic 新字段（如 thinking、cache_control）不丢失 |
-| SSE 原样转发 | 避免解析缓冲造成的首字延迟与事件顺序变化 |
-| 配置与数据放 exe 同目录 | 便携、可整目录拷贝；避免把密钥写进用户 Roaming |
-| 默认仅监听 127.0.0.1 | 降低误暴露风险；局域网需显式开启并建议配置本地密钥 |
-| 请求日志仅内存 | 避免长期落盘泄露对话内容，也减少磁盘 IO |
-
-## 10. 已知限制与改进方向
-
-- **仅 Windows**：托盘、控制台隐藏、注册表自启动均为 Windows 实现。
-- **强依赖桌面端登录**：桌面端退出登录或令牌过期且未续期时，网关无法工作。
-- **单账号**：无多账号轮换；这是有意的风控选择。
-- **本地密钥明文存储**：`config.json` 中为明文，请勿分享该文件。
-- **请求日志不持久化**：重启后只剩系统日志与用量文件。
-- **CLI 帮助文案**：`main.rs` 的 `override_usage` 提到 `refresh-token`，但该子命令已不存在（令牌刷新交由桌面端），后续可清理。
-- **上游接口未公开**：端点、请求头与错误码来自实测，上游变更可能导致失效。
-
-## 11. 代码索引
+## 7. 关键代码索引
 
 | 关注点 | 位置 |
 | --- | --- |
-| 路由注册 | `server.rs::router` |
-| 本地密钥校验 | `server.rs::check_auth` |
-| 积分护栏 | `server.rs::ensure_credits` |
-| 上游请求头 | `server.rs::send_upstream` |
-| 401 重试一次 | `server.rs::send_with_auth_retry` |
-| 错误码映射 | `server.rs::map_error_status` |
-| OpenAI 请求转换 | `openai.rs::convert_request` |
-| OpenAI 流式转换 | `openai.rs::Sse2OpenAi::feed` |
-| Responses 转换 | `openai.rs::convert_responses_request` / `ResponsesSseTranslator` |
-| 并发与间隔 | `account.rs::Account::acquire` |
-| 凭据同步 | `desktop_auth.rs::AuthHandle` |
-| 托盘与自启动 | `gui.rs::create_tray` / `apply_auto_start` |
+| 协议基线与常量 | `src/config/mod.rs` |
+| 桌面端 `app.asar` 解析 | `src/desktop/asar.rs` |
+| 版本与风控漂移探针 | `src/desktop/probe.rs` |
+| 凭据只读同步 | `src/desktop/auth.rs` |
+| 运行时风控熔断守卫 | `src/upstream/guard.rs` |
+| 并发闸门与最小间隔 | `src/upstream/gate.rs` |
+| 上游请求头与 401 重试 | `src/upstream/client.rs` |
+| 错误码映射 | `src/upstream/errors.rs` |
+| 协议转换（Chat / Responses / SSE） | `src/protocol/` |
+| 本地路由与流式转发 | `src/gateway/` |
+| GUI 告警横幅与 60s 巡检 | `src/ui/pages.rs` / `src/ui/mod.rs` |

@@ -1,41 +1,12 @@
-// credits.rs - 积分查询（OP credits）+ 签到状态
-//
-// 实测事实：
-// - 积分体系是 OP credits（账号 is_migrated_to_op=true），旧接口 token_plan_credit 恒为 0
-// - get_membership_info 无需 query 参数，Bearer + POST {} 即可
-// - 响应字段：op_credit_summary.total_remaining_amount（字符串）、tp_remains（Token Plan）
+// upstream/billing.rs - 积分查询（OP credits）+ Token Plan 5 小时/周实时额度 + 每日签到接口
+use std::time::Duration;
+
 use anyhow::{Context, Result};
 
 use crate::config;
+use crate::domain::credits::{CodingPlanQuota, CreditSnapshot, SigninStatus};
 
-#[derive(Debug, Clone, Default)]
-pub struct CodingPlanQuota {
-    pub interval_remaining_percent: f64,
-    pub interval_remains_ms: u64,
-    pub interval_unlimited: bool,
-    pub weekly_remaining_percent: f64,
-    pub weekly_remains_ms: u64,
-    pub weekly_unlimited: bool,
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct CreditSnapshot {
-    pub op_total: f64,
-    pub op_free: f64,
-    pub op_purchased: f64,
-    pub tp_remains: f64,
-    /// 账号级稳定 ID，用作 x-mavis-agent-id（实测即 membership_info 的 op_group_id）
-    pub agent_id: String,
-    /// 5 小时 / 周滚动窗口实时配额（来自 coding_plan/remains）
-    pub coding_plan: Option<CodingPlanQuota>,
-}
-
-impl CreditSnapshot {
-    #[allow(dead_code)] // M2 积分护栏用
-    pub fn min_for_guard(&self) -> f64 {
-        self.op_total
-    }
-}
+const META_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// 宽松解析：数字或字符串形式的浮点
 fn num(v: &serde_json::Value) -> Option<f64> {
@@ -46,11 +17,16 @@ fn num(v: &serde_json::Value) -> Option<f64> {
     }
 }
 
-/// 查询积分与 Token Plan 余额
-pub async fn membership_info(http: &reqwest::Client, access_token: &str) -> Result<CreditSnapshot> {
+/// 仅查询 OP 积分与基础会员信息（单次请求，供请求后低频对账，避免重复拉取 coding_plan/remains）
+pub async fn membership_info_only(
+    http: &reqwest::Client,
+    access_token: &str,
+) -> Result<CreditSnapshot> {
     let resp = http
         .post(config::MEMBERSHIP_INFO_URL)
+        .timeout(META_TIMEOUT)
         .bearer_auth(access_token)
+        .header("Accept", "application/json")
         .json(&serde_json::json!({}))
         .send()
         .await
@@ -58,7 +34,10 @@ pub async fn membership_info(http: &reqwest::Client, access_token: &str) -> Resu
     let status = resp.status();
     let body = resp.text().await.unwrap_or_default();
     if !status.is_success() {
-        anyhow::bail!("get_membership_info HTTP {status}: {}", truncate(&body, 300));
+        anyhow::bail!(
+            "get_membership_info HTTP {status}: {}",
+            config::truncate_str(&body, 200)
+        );
     }
     let root: serde_json::Value =
         serde_json::from_str(&body).context("get_membership_info 响应非法 JSON")?;
@@ -66,7 +45,7 @@ pub async fn membership_info(http: &reqwest::Client, access_token: &str) -> Resu
         .get("op_credit_summary")
         .cloned()
         .unwrap_or(serde_json::Value::Null);
-    let agent_id = root
+    let op_group_id = root
         .get("op_group_id")
         .and_then(|v| match v {
             serde_json::Value::String(s) => Some(s.clone()),
@@ -74,22 +53,34 @@ pub async fn membership_info(http: &reqwest::Client, access_token: &str) -> Resu
             _ => None,
         })
         .unwrap_or_default();
-    let coding_plan = if !agent_id.is_empty() {
-        coding_plan_remains(http, access_token, &agent_id).await.ok()
-    } else {
-        None
-    };
     Ok(CreditSnapshot {
-        op_total: num(op.get("total_remaining_amount").unwrap_or(&serde_json::Value::Null))
-            .unwrap_or(0.0),
-        op_free: num(op.get("free_remaining_amount").unwrap_or(&serde_json::Value::Null))
-            .unwrap_or(0.0),
-        op_purchased: num(op.get("purchased_remaining_amount").unwrap_or(&serde_json::Value::Null))
-            .unwrap_or(0.0),
+        op_total: num(op
+            .get("total_remaining_amount")
+            .unwrap_or(&serde_json::Value::Null))
+        .unwrap_or(0.0),
+        op_free: num(op
+            .get("free_remaining_amount")
+            .unwrap_or(&serde_json::Value::Null))
+        .unwrap_or(0.0),
+        op_purchased: num(op
+            .get("purchased_remaining_amount")
+            .unwrap_or(&serde_json::Value::Null))
+        .unwrap_or(0.0),
         tp_remains: num(root.get("tp_remains").unwrap_or(&serde_json::Value::Null)).unwrap_or(0.0),
-        agent_id,
-        coding_plan,
+        op_group_id,
+        coding_plan: None,
     })
+}
+
+/// 查询积分与 Token Plan 5 小时/周实时配额
+pub async fn membership_info(http: &reqwest::Client, access_token: &str) -> Result<CreditSnapshot> {
+    let mut snap = membership_info_only(http, access_token).await?;
+    if !snap.op_group_id.is_empty() {
+        snap.coding_plan = coding_plan_remains(http, access_token, &snap.op_group_id)
+            .await
+            .ok();
+    }
+    Ok(snap)
 }
 
 /// 查询 Token Plan 5 小时 / 周滚动窗口实时配额（与桌面端同源）
@@ -100,6 +91,7 @@ pub async fn coding_plan_remains(
 ) -> Result<CodingPlanQuota> {
     let resp = http
         .get(config::CODING_PLAN_REMAINS_URL)
+        .timeout(META_TIMEOUT)
         .query(&[("business", "Agent"), ("device_platform", "desktop")])
         .bearer_auth(access_token)
         .header("X-Group-Id", group_id)
@@ -110,14 +102,21 @@ pub async fn coding_plan_remains(
     let status = resp.status();
     let body = resp.text().await.unwrap_or_default();
     if !status.is_success() {
-        anyhow::bail!("coding_plan/remains HTTP {status}: {}", truncate(&body, 300));
+        anyhow::bail!(
+            "coding_plan/remains HTTP {status}: {}",
+            config::truncate_str(&body, 200)
+        );
     }
     parse_coding_plan_remains(&body).context("coding_plan/remains 响应缺少有效配额条目")
 }
 
 fn parse_coding_plan_remains(body: &str) -> Option<CodingPlanQuota> {
     let root: serde_json::Value = serde_json::from_str(body).ok()?;
-    let list = root.get("model_remains")?.as_array()?;
+    let list = root
+        .get("data")
+        .and_then(|d| d.get("model_remains"))
+        .or_else(|| root.get("model_remains"))?
+        .as_array()?;
     let item = list
         .iter()
         .find(|e| e.get("model_name").and_then(|v| v.as_str()) == Some("general"))
@@ -143,10 +142,6 @@ fn parse_coding_plan_remains(body: &str) -> Option<CodingPlanQuota> {
             .get("current_weekly_remaining_percent")
             .unwrap_or(&serde_json::Value::Null))
         .unwrap_or(0.0),
-        weekly_remains_ms: item
-            .get("weekly_remains_time")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0),
         weekly_unlimited: item
             .get("current_weekly_status")
             .and_then(|v| v.as_u64())
@@ -154,21 +149,14 @@ fn parse_coding_plan_remains(body: &str) -> Option<CodingPlanQuota> {
     })
 }
 
-#[derive(Debug, Clone, Default)]
-pub struct SigninStatus {
-    pub signed_today: bool,
-    pub cycle_day: Option<u64>,
-    pub cycle_len: Option<u64>,
-    #[allow(dead_code)] // 调试用：接口失败时保留原始响应摘要
-    pub raw_status: String,
-}
-
 /// 签到状态（7 天周期，每天 400 分，第 4/7 天 1000 分）
 pub async fn signin_status(http: &reqwest::Client, access_token: &str) -> SigninStatus {
     let resp = http
         .get(config::SIGNIN_STATUS_URL)
+        .timeout(META_TIMEOUT)
         .query(&[("timezone_id", "Asia/Shanghai")])
         .bearer_auth(access_token)
+        .header("Accept", "application/json")
         .send()
         .await;
     match resp {
@@ -176,14 +164,14 @@ pub async fn signin_status(http: &reqwest::Client, access_token: &str) -> Signin
             let body = r.text().await.unwrap_or_default();
             parse_signin(&body)
         }
-        Ok(r) => SigninStatus {
-            raw_status: format!("HTTP {}", r.status()),
-            ..Default::default()
-        },
-        Err(e) => SigninStatus {
-            raw_status: format!("err: {e}"),
-            ..Default::default()
-        },
+        Ok(r) => {
+            tracing::debug!("signin/status HTTP {}", r.status());
+            SigninStatus::default()
+        }
+        Err(e) => {
+            tracing::debug!("signin/status 请求失败: {e}");
+            SigninStatus::default()
+        }
     }
 }
 
@@ -191,8 +179,10 @@ pub async fn signin_status(http: &reqwest::Client, access_token: &str) -> Signin
 pub async fn claim_signin(http: &reqwest::Client, access_token: &str) -> Result<SigninStatus> {
     let resp = http
         .post(config::SIGNIN_CLAIM_URL)
+        .timeout(META_TIMEOUT)
         .query(&[("timezone_id", "Asia/Shanghai")])
         .bearer_auth(access_token)
+        .header("Accept", "application/json")
         .json(&serde_json::json!({}))
         .send()
         .await
@@ -200,7 +190,10 @@ pub async fn claim_signin(http: &reqwest::Client, access_token: &str) -> Result<
     let status = resp.status();
     let body = resp.text().await.unwrap_or_default();
     if !status.is_success() {
-        anyhow::bail!("signin/claim HTTP {status}: {}", truncate(&body, 300));
+        anyhow::bail!(
+            "signin/claim HTTP {status}: {}",
+            config::truncate_str(&body, 200)
+        );
     }
     let root: serde_json::Value =
         serde_json::from_str(&body).context("signin/claim 响应非法 JSON")?;
@@ -221,10 +214,7 @@ pub async fn claim_signin(http: &reqwest::Client, access_token: &str) -> Result<
 }
 
 fn parse_signin(body: &str) -> SigninStatus {
-    let mut st = SigninStatus {
-        raw_status: truncate(body, 200),
-        ..Default::default()
-    };
+    let mut st = SigninStatus::default();
     if let Ok(root) = serde_json::from_str::<serde_json::Value>(body) {
         if let Some(days) = root
             .get("data")
@@ -271,15 +261,6 @@ mod tests {
         assert_eq!(q.interval_remains_ms, 13742821);
         assert!(!q.interval_unlimited);
         assert!((q.weekly_remaining_percent - 66.0).abs() < 1e-6);
-        assert_eq!(q.weekly_remains_ms, 272942821);
         assert!(!q.weekly_unlimited);
-    }
-}
-
-fn truncate(s: &str, n: usize) -> String {
-    if s.len() <= n {
-        s.to_string()
-    } else {
-        format!("{}...", &s[..n])
     }
 }

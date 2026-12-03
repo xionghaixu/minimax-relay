@@ -14,8 +14,8 @@ Rust 编写，单个 `exe`，带桌面窗口、系统托盘与开机自启动；
 - **两种协议**：Anthropic Messages 原样透传；OpenAI Chat Completions / Responses 双向转换（含流式 SSE）
 - **桌面 GUI**：运行总览、请求/系统日志、设置三页；托盘常驻，关闭窗口可最小化到托盘
 - **开机自启动**：写入 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`，随 Windows 启动并隐藏到托盘
-- **积分可视化**：OP 积分、Token Plan 余量、签到状态、今日用量与消耗
-- **风控纪律**：并发闸门（默认 2）、最小请求间隔 300ms + jitter、零自动重试、429 原样透传
+- **积分与额度可视化**：OP 积分、Token Plan 5 小时 / 周滚动窗口实时剩余与重置倒计时、签到状态（可选定时自动签到）、今日用量与消耗
+- **风控纪律与自动漂移保护**：并发闸门（默认 2，覆盖完整流式生命周期）、最小请求间隔 300ms + jitter、请求头与 MiniMax Code v3.1.22 对齐（含 `X-Mavis-Turn-Id` / `X-Mavis-Turn-Phase` / `anthropic-version`）、零自动重试；内置**桌面端版本与协议/风控漂移探针**（只读巡检 `app.asar`、`config.yaml` 与 `auth.json`，检测到新增风控头/UA/网关变更时自动暂停转发）与**运行时风控熔断**（遇 `40320` 禁发或 `403` 立即硬熔断，连续 3 次 `429` 自动冷却 5 分钟）
 - **本地安全**：默认只监听 `127.0.0.1`；可选本地密钥校验与积分下限保护
 
 ---
@@ -126,17 +126,17 @@ curl http://127.0.0.1:8399/v1/messages `
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| `GET` | `/health` | 健康检查；令牌过期时返回 `503` |
+| `GET` | `/health` | 健康检查；返回桌面端版本、漂移级别与风控状态，令牌过期或风控暂停/熔断时返回 `503` |
 | `GET` | `/v1/models` | 模型列表（读取桌面端配置） |
 | `POST` | `/v1/messages` | Anthropic Messages，透传 + SSE |
 | `POST` | `/v1/chat/completions` | OpenAI Chat Completions，协议转换 |
 | `POST` | `/v1/responses` | OpenAI Responses API，协议转换 |
 
-鉴权：`Authorization: Bearer <key>` 或 `x-api-key: <key>`（仅在设置本地密钥后校验）。
+鉴权：`Authorization: Bearer <key>`、`x-api-key: <key>` 或 `api-key: <key>`（仅在设置本地密钥后校验）。
 
 ## 配置
 
-配置文件：**exe 同目录 `config.json`**（首次保存设置时生成）。设置页修改后点击「保存配置」，涉及端口/并发的改动会自动重启网关。
+配置文件：**exe 同目录 `config.json`**（首次保存设置时生成）。设置页修改后点击「保存配置」，涉及端口/并发的改动会自动重启网关；CLI `serve` 模式同样自动读取 `config.json`，并可由命令行参数或环境变量覆盖。
 
 | 字段 | 默认值 | 说明 |
 | --- | --- | --- |
@@ -145,18 +145,24 @@ curl http://127.0.0.1:8399/v1/messages `
 | `default_model` | `MiniMax-M3.1-Flash` | 缺省模型 |
 | `force_model` | `false` | 强制用默认模型覆盖客户端请求里的 `model` |
 | `local_key` | 空 | 本地访问密钥；空 = 不校验 |
-| `min_credits` | `0` | OP 积分下限；低于下限且 Token Plan 耗尽时返回 `402` |
+| `min_credits` | `0` | OP 积分下限；低于下限且 5 小时/周 Token Plan 耗尽时返回 `402` |
 | `max_concurrent` | `2` | 并发上限（1–4） |
-| `min_interval_ms` | `300` | 两次请求的最小间隔（额外叠加 150–600ms 随机抖动） |
+| `min_interval_ms` | `300` | 两次请求的最小间隔（0–10000ms，额外叠加 150–600ms 随机抖动） |
 | `auto_start_on_boot` | `false` | 开机自启动 |
 | `minimize_to_tray_on_close` | `true` | 关闭窗口时最小化到托盘 |
 | `start_minimized` | `false` | 启动时直接隐藏到托盘 |
+| `auto_signin` | `false` | 每日到达设定时间后若未签到则自动领取签到积分 |
+| `auto_signin_time` | `08:00` | 自动签到触发时间（本地时间 `HH:MM`） |
+| `block_on_risk_drift` | `true` | 检测到桌面端新增未适配请求头/UA/网关/auth 结构变更时自动暂停转发（推荐开启） |
+| `strict_version_guard` | `false` | 严格版本模式：桌面端升级版本号即暂停转发直至人工确认 |
+| `acknowledged_desktop_version` | 空 | 最近人工确认的桌面端基线版本（空 = 使用内置基线 `3.1.22`） |
 
 环境变量：
 
 | 变量 | 说明 |
 | --- | --- |
 | `MINIMAX_HOME` | 覆盖桌面端数据目录（默认 `~/.minimax`） |
+| `MINIMAX_INSTALL_DIR` | 覆盖 MiniMax Code 安装目录（用于探测 `resources/app.asar`） |
 | `MINIMAX_RELAY_HOME` | 覆盖本程序数据目录（默认 exe 同目录） |
 | `MINIMAX_RELAY_KEY` | CLI `serve` 模式下的本地密钥 |
 | `MINIMAX_RELAY_MIN_CREDITS` | CLI `serve` 模式下的积分下限 |
@@ -173,27 +179,36 @@ curl http://127.0.0.1:8399/v1/messages `
 
 ## 风控与安全
 
-- 单账号并发闸门 + 最小请求间隔，避免突发流量触发上游限流
-- 模型请求**零自动重试**；`429`、`50111`、`42212`、`50150` 直接映射为 `429`，`50110`（余额不足）映射为 `402`
+- **桌面端升级与风控漂移自动探针**：零依赖只读巡检 `app.asar`、`~/.minimax/config.yaml` 与 `auth.json`（启动检测 + 后台每 60 秒轻量巡检）；检测到新增未适配 `X-Mavis-*` 头、UA、网关地址或凭据结构变更时，默认自动暂停转发（`503`）并在界面弹出明细告警，避免桌面端升级调整风控后盲目继续调用
+- **运行时风控熔断**：上游返回 `40320`（账号被限制发消息）或 HTTP `403` 时立即硬熔断暂停转发，需人工核查桌面端后手动恢复；连续 3 次触发 `429` / 额度拒绝时自动冷却 5 分钟
+- 单账号并发闸门 + 最小请求间隔，并发许可覆盖完整流式生命周期，避免突发流量触发上游限流
+- 模型请求**零自动重试**；`429`、`50111`、`42212`、`50150`、`2056`、`2067` 直接映射为 `429`，`50110`、`1400010161`、`1008`（余额不足）映射为 `402`，`40320` 映射为 `403` 并触发硬熔断，`50151` / `529` 映射为 `503`，`2066` 映射为 `504`
 - 唯一的重试：上游 `401` 且检测到桌面端 `auth.json` 已更新时，重试一次（此时尚未向客户端输出任何字节）
+- 后台账单/额度对账带 30 秒冷却去重，前台/托盘轮询降频且已签到日期持久化，当天不再重复轮询签到接口
 - 默认仅监听回环地址；局域网模式请自行评估风险并务必配置本地密钥
-- 日志脱敏：不打印 access token / refresh token
+- 日志脱敏：不打印 access token，且不将 `refreshToken` 读入内存
 - 桌面端凭据只读，不会修改或主动刷新，避免与桌面端争抢 refresh token
+
+## 卸载（绿色免安装）
+
+本程序为单目录便携版，不向 `Program Files` 或 `AppData` 写入文件。如需彻底卸载：
+1. 若曾开启「开机自启动」，先在托盘菜单或设置页取消勾选（会自动清理注册表 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 下的 `MiniMax Relay` 项）；
+2. 退出程序后，直接删除程序所在目录即可，零残留。
 
 ## 目录结构
 
 ```
 minimax-relay/
 ├─ src/
-│  ├─ main.rs          # 入口：GUI / CLI 双模式
-│  ├─ gui.rs           # egui 窗口、托盘、开机自启动、日志缓冲
-│  ├─ config.rs        # 配置持久化、端点常量、桌面端模型解析
-│  ├─ desktop_auth.rs  # 只读读取并同步桌面端 auth.json
-│  ├─ account.rs       # 并发闸门 + 最小间隔（风控核心）
-│  ├─ server.rs        # Axum 路由、上游转发、错误映射、请求记录
-│  ├─ openai.rs        # OpenAI Chat / Responses ↔ Anthropic 协议转换
-│  ├─ credits.rs       # OP 积分、Token Plan、签到状态
-│  └─ usage.rs         # 用量 jsonl 记录与积分对账
+│  ├─ main.rs          # 入口：GUI / CLI 双模式装配
+│  ├─ config/          # 路径、协议基线常量、config.json 与桌面端 config.yaml 解析
+│  ├─ domain/          # 纯领域模型（积分、5h/周额度、签到、漂移与熔断状态）
+│  ├─ desktop/         # 桌面端只读适配层（auth.json 同步 / app.asar 解析 / 漂移探针）
+│  ├─ protocol/        # 协议翻译层（Anthropic / OpenAI Chat / Responses / SSE）
+│  ├─ upstream/        # 上游通信与风控层（并发闸门 / RiskGuard 熔断 / 错误码 / 请求头 / 账单）
+│  ├─ telemetry/       # 异步 JSONL 用量落盘、今日汇总与 30s 冷却积分对账
+│  ├─ gateway/         # 本地 HTTP 网关层（Axum 路由、鉴权、风控检查、流式转发）
+│  └─ ui/              # 桌面表现层（egui 页面与告警横幅、主题、系统托盘、60s 升级巡检）
 ├─ docs/ARCHITECTURE.md
 ├─ Cargo.toml
 └─ config.json         # 运行时生成，不提交

@@ -1,7 +1,7 @@
-// desktop_auth.rs - 只读读取桌面端 auth.json（绝不修改桌面端凭据文件，绝不主动刷新）
+// desktop/auth.rs - 只读读取桌面端 auth.json（绝不修改桌面端凭据文件，绝不主动刷新）
 //
-// - auth.json 是明文 JSON：records.{key} 内含 accessToken/refreshToken/expiresAtMs/generation
-// - 本程序只做被动读取与同步，令牌刷新完全由 MiniMax Code 桌面端自身负责
+// - auth.json 是明文 JSON：records.{key} 内含 accessToken/expiresAtMs/generation
+// - 本程序只做被动读取与同步（甚至不将 refreshToken 读入内存），令牌刷新完全由 MiniMax Code 桌面端负责
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -14,13 +14,9 @@ use crate::config;
 #[derive(Debug, Clone)]
 pub struct DesktopCredentials {
     pub access_token: String,
-    pub refresh_token: String,
     pub expires_at_ms: i64,
     pub generation: u64,
-    pub login_epoch: String,
     pub client_id: String,
-    /// 在 records 对象中的 key（写回时定位用）
-    pub record_key: String,
 }
 
 impl DesktopCredentials {
@@ -31,6 +27,28 @@ impl DesktopCredentials {
     pub fn expired(&self) -> bool {
         self.remaining_secs() <= 0
     }
+}
+
+/// 校验 auth.json 的 schemaVersion 与有效记录（供漂移探针复用，不暴露令牌）
+pub fn inspect_auth_schema(path: &Path) -> Result<(Option<u64>, bool)> {
+    let raw = std::fs::read_to_string(path)
+        .with_context(|| format!("读取 auth.json 失败: {}", path.display()))?;
+    let root: Value = serde_json::from_str(&raw).context("auth.json 不是合法 JSON")?;
+    let schema = root.get("schemaVersion").and_then(Value::as_u64);
+    let has_valid = root
+        .get("records")
+        .and_then(Value::as_object)
+        .map(|recs| {
+            recs.values().any(|rec| {
+                rec.get("clientId").and_then(Value::as_str) == Some(config::CLIENT_ID)
+                    && rec
+                        .get("accessToken")
+                        .and_then(Value::as_str)
+                        .is_some_and(|t| !t.is_empty())
+            })
+        })
+        .unwrap_or(false);
+    Ok((schema, has_valid))
 }
 
 /// 从 auth.json 读取凭据：过滤 clientId=mcode-public，取 expiresAtMs 最大的记录
@@ -44,7 +62,7 @@ pub fn load_from(path: &Path) -> Result<DesktopCredentials> {
         .context("auth.json 缺少 records 对象")?;
 
     let mut best: Option<DesktopCredentials> = None;
-    for (key, rec) in records {
+    for rec in records.values() {
         let client_id = rec.get("clientId").and_then(Value::as_str).unwrap_or("");
         if client_id != config::CLIENT_ID {
             continue;
@@ -59,22 +77,15 @@ pub fn load_from(path: &Path) -> Result<DesktopCredentials> {
         }
         let cred = DesktopCredentials {
             access_token,
-            refresh_token: rec
-                .get("refreshToken")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string(),
             expires_at_ms: rec.get("expiresAtMs").and_then(Value::as_i64).unwrap_or(0),
             generation: rec.get("generation").and_then(Value::as_u64).unwrap_or(0),
-            login_epoch: rec
-                .get("loginEpoch")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string(),
             client_id: client_id.to_string(),
-            record_key: key.clone(),
         };
-        if best.as_ref().map(|b| cred.expires_at_ms > b.expires_at_ms).unwrap_or(true) {
+        if best
+            .as_ref()
+            .map(|b| cred.expires_at_ms > b.expires_at_ms)
+            .unwrap_or(true)
+        {
             best = Some(cred);
         }
     }
@@ -130,11 +141,20 @@ impl AuthHandle {
             let mut guard = self.cred.lock().await;
             if file_cred.generation > guard.generation
                 || file_cred.expires_at_ms > guard.expires_at_ms
+                || file_cred.access_token != guard.access_token
             {
                 *guard = file_cred;
                 return true;
             }
         }
         false
+    }
+
+    /// 强制从桌面端 auth.json 重新加载并覆盖内存凭据（用于手动刷新，保持运行中网关共享同一 AuthHandle）
+    pub async fn reload_from_file(&self) -> Result<()> {
+        let file_cred = load_from(&self.path)?;
+        let mut guard = self.cred.lock().await;
+        *guard = file_cred;
+        Ok(())
     }
 }

@@ -1,13 +1,21 @@
-// config.rs - 路径、常量与桌面配置持久化
-#![allow(dead_code)] // 部分常量在 GUI/CLI 中未全部使用
+// config/mod.rs - 路径、协议基线常量与程序配置持久化
+pub mod desktop_yaml;
+
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-pub const USER_AGENT: &str = "MiniMaxAgent";
+pub use desktop_yaml::{load_desktop_models, load_desktop_yaml};
 
-// 上游端点（均为实测验证过的最小形式）
-pub const OAUTH_TOKEN_URL: &str = "https://account.minimax.cn/oauth2/token";
+// ---------- MiniMax Code 桌面端已验证基线契约（升级维护只需核对本区块） ----------
+pub const BASELINE_DESKTOP_VERSION: &str = "3.1.22";
+pub const EXPECTED_MANAGED_BASE_URL: &str = "https://agent.minimax.cn/mavis/api/v1/llm/v1";
+pub const USER_AGENT: &str = "MiniMaxAgent";
+pub const ANTHROPIC_VERSION: &str = "2023-06-01";
+pub const DEFAULT_AGENT_ID: &str = "main";
+pub const AUTH_SCHEMA_VERSION: u64 = 1;
+
+// 上游端点（与 MiniMax Code v3.1.22 对齐）
 pub const MEMBERSHIP_INFO_URL: &str =
     "https://agent.minimax.cn/matrix/api/v1/commerce/get_membership_info";
 pub const CODING_PLAN_REMAINS_URL: &str =
@@ -29,115 +37,6 @@ pub const DEFAULT_MIN_INTERVAL_MS: u64 = 300;
 pub const DEFAULT_BIND: &str = "127.0.0.1";
 pub const DEFAULT_PORT: u16 = 8399;
 pub const DEFAULT_MODEL: &str = "MiniMax-M3.1-Flash";
-
-/// 从 MiniMax 桌面端 ~/.minimax/config.yaml 读取可用模型列表与默认模型
-pub fn load_desktop_models() -> (Vec<String>, Option<String>) {
-    let path = minimax_home().join("config.yaml");
-    let Ok(raw) = std::fs::read_to_string(&path) else {
-        return (Vec::new(), None);
-    };
-    parse_desktop_models_yaml(&raw)
-}
-
-fn parse_desktop_models_yaml(raw: &str) -> (Vec<String>, Option<String>) {
-    let mut models_keys = Vec::new();
-    let mut model_order = Vec::new();
-    let mut whitelist = Vec::new();
-    let mut default_model: Option<String> = None;
-
-    let mut in_provider = false;
-    let mut in_minimax = false;
-    let mut section = ""; // "models" | "model_order" | "whitelist" | ""
-
-    for line in raw.lines() {
-        let trimmed_end = line.trim_end();
-        let trimmed = trimmed_end.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        let indent = line.len() - line.trim_start().len();
-
-        if indent == 0 {
-            in_provider = trimmed == "provider:";
-            in_minimax = false;
-            section = "";
-            if let Some(rest) = trimmed.strip_prefix("defaultModel:") {
-                let val = rest.trim().trim_matches(|c| c == '\'' || c == '"');
-                let val = val.strip_prefix("minimax/").unwrap_or(val);
-                if !val.is_empty() {
-                    default_model = Some(val.to_string());
-                }
-            }
-            continue;
-        }
-
-        if !in_provider {
-            continue;
-        }
-
-        if indent == 2 {
-            in_minimax = trimmed == "minimax:";
-            section = "";
-            continue;
-        }
-
-        if !in_minimax {
-            continue;
-        }
-
-        if indent == 4 {
-            section = match trimmed {
-                "models:" => "models",
-                "model_order:" => "model_order",
-                "whitelist:" => "whitelist",
-                _ => "",
-            };
-            continue;
-        }
-
-        if indent == 6 {
-            match section {
-                "models" => {
-                    if let Some(key) = trimmed.strip_suffix(':') {
-                        let key = key.trim().trim_matches(|c| c == '\'' || c == '"');
-                        if !key.is_empty() {
-                            models_keys.push(key.to_string());
-                        }
-                    }
-                }
-                "model_order" => {
-                    if let Some(item) = trimmed.strip_prefix("- ") {
-                        let item = item.trim().trim_matches(|c| c == '\'' || c == '"');
-                        if !item.is_empty() {
-                            model_order.push(item.to_string());
-                        }
-                    }
-                }
-                "whitelist" => {
-                    if let Some(item) = trimmed.strip_prefix("- ") {
-                        let item = item.trim().trim_matches(|c| c == '\'' || c == '"');
-                        if !item.is_empty() {
-                            whitelist.push(item.to_string());
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-
-    let mut result = Vec::new();
-    for id in model_order
-        .into_iter()
-        .chain(whitelist)
-        .chain(models_keys)
-    {
-        if !result.contains(&id) {
-            result.push(id);
-        }
-    }
-    (result, default_model)
-}
 
 /// 本程序数据目录：与可执行文件同目录（可通过 MINIMAX_RELAY_HOME 覆盖）
 pub fn app_dir() -> PathBuf {
@@ -182,7 +81,7 @@ pub fn auth_json_path() -> PathBuf {
         .join("auth.json")
 }
 
-/// 统一的 HTTP 客户端（UA 与桌面端一致）
+/// 统一的 HTTP 客户端（UA 与桌面端一致；不设全局读取超时以免中断长 SSE 流）
 pub fn http_client() -> reqwest::Client {
     reqwest::Client::builder()
         .user_agent(USER_AGENT)
@@ -191,7 +90,7 @@ pub fn http_client() -> reqwest::Client {
         .expect("构建 http client")
 }
 
-/// 桌面端 GUI 配置：持久化到程序同目录 config.json
+/// 桌面端 GUI / CLI 共享配置：持久化到程序同目录 config.json
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -217,6 +116,14 @@ pub struct AppConfig {
     pub auto_signin: bool,
     /// 自动签到触发时间（本地时间 HH:MM，默认 08:00；到达该时间后若未签则自动签到）
     pub auto_signin_time: String,
+    /// 最近确认已签到的本地日期（YYYY-MM-DD），重启后当天不再重复查询签到状态
+    pub last_signin_date: String,
+    /// 检测到桌面端协议/风控漂移时自动暂停转发（强烈建议开启）
+    pub block_on_risk_drift: bool,
+    /// 严格版本模式：桌面端只要版本号变动（即便协议指纹未变）也暂停转发直到人工确认
+    pub strict_version_guard: bool,
+    /// 用户最近一次已确认的桌面端版本号（空 = 使用编译期基线 BASELINE_DESKTOP_VERSION）
+    pub acknowledged_desktop_version: String,
 }
 
 impl Default for AppConfig {
@@ -235,6 +142,10 @@ impl Default for AppConfig {
             start_minimized: false,
             auto_signin: false,
             auto_signin_time: "08:00".to_string(),
+            last_signin_date: String::new(),
+            block_on_risk_drift: true,
+            strict_version_guard: false,
+            acknowledged_desktop_version: String::new(),
         }
     }
 }
@@ -277,44 +188,33 @@ impl AppConfig {
         std::fs::write(&path, serde_json::to_string_pretty(self)?)?;
         Ok(())
     }
+
+    pub fn effective_baseline_version(&self) -> &str {
+        let ack = self.acknowledged_desktop_version.trim();
+        if ack.is_empty() {
+            BASELINE_DESKTOP_VERSION
+        } else {
+            ack
+        }
+    }
+}
+
+/// UTF-8 安全字符串截断（按字符数截断，绝不在多字节字符中间切片 panic）
+pub fn truncate_str(s: &str, max_chars: usize) -> String {
+    match s.char_indices().nth(max_chars) {
+        Some((idx, _)) => format!("{}...", &s[..idx]),
+        None => s.to_string(),
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::parse_desktop_models_yaml;
+    use super::truncate_str;
 
     #[test]
-    fn parses_desktop_config_yaml_models() {
-        let sample = r#"
-logLevel: info
-provider:
-  minimax:
-    name: MiniMax
-    models:
-      MiniMax-M3:
-        name: M3
-      MiniMax-M3.1-Flash:
-        name: M3.1-Flash
-    model_order:
-      - MiniMax-M3.1-Flash
-      - MiniMax-M3
-    whitelist:
-      - MiniMax-M2.7-highspeed
-      - MiniMax-M2.7
-      - MiniMax-M3
-      - MiniMax-M3.1-Flash
-defaultModel: minimax/MiniMax-M3.1-Flash
-"#;
-        let (models, def) = parse_desktop_models_yaml(sample);
-        assert_eq!(
-            models,
-            vec![
-                "MiniMax-M3.1-Flash",
-                "MiniMax-M3",
-                "MiniMax-M2.7-highspeed",
-                "MiniMax-M2.7"
-            ]
-        );
-        assert_eq!(def.as_deref(), Some("MiniMax-M3.1-Flash"));
+    fn truncate_str_handles_multibyte_utf8_safely() {
+        let s = "上游返回中文错误消息：额度超限";
+        assert_eq!(truncate_str(s, 6), "上游返回中文...");
+        assert_eq!(truncate_str("abc", 10), "abc");
     }
 }
